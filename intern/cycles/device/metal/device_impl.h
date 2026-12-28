@@ -15,6 +15,7 @@
 #  include "device/metal/util.h"
 
 #  include <Metal/Metal.h>
+#  include <atomic>
 
 CCL_NAMESPACE_BEGIN
 
@@ -78,7 +79,7 @@ class MetalDevice : public Device {
   int max_threads_per_threadgroup;
 
   int mtlDevId = 0;
-  bool has_error = false;
+  std::atomic_bool has_error = false;
 
   struct MetalMem {
     device_memory *mem = nullptr;
@@ -106,7 +107,7 @@ class MetalDevice : public Device {
 
   MetalPipelineType kernel_specialization_level = PSO_GENERIC;
 
-  int device_id = 0;
+  std::atomic_int device_id = 0;
 
   static thread_mutex existing_devices_mutex;
   static std::map<int, MetalDevice *> active_device_ids;
@@ -122,6 +123,7 @@ class MetalDevice : public Device {
 
   BVHLayoutMask get_bvh_layout_mask(uint64_t kernel_features) const override;
 
+  const string &error_message() override;
   void set_error(const string &error) override;
 
   MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);

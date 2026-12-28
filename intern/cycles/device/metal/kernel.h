@@ -9,6 +9,7 @@
 #  include "device/kernel.h"
 
 #  include <Metal/Metal.h>
+#  include <memory>
 
 CCL_NAMESPACE_BEGIN
 
@@ -58,7 +59,7 @@ const char *kernel_type_as_string(MetalPipelineType pso_type);
 /* A pipeline object that can be shared between multiple instances of MetalDeviceQueue. */
 class MetalKernelPipeline {
  public:
-  void compile();
+  bool compile();
 
   int pipeline_id;
   int originating_device_id;
@@ -75,9 +76,7 @@ class MetalKernelPipeline {
   int threads_per_threadgroup;
 
   DeviceKernel device_kernel;
-  bool loaded = false;
   id<MTLDevice> mtlDevice = nil;
-  id<MTLFunction> function = nil;
   id<MTLComputePipelineState> pipeline = nil;
   int num_threads_per_block = 0;
 
@@ -120,7 +119,8 @@ int num_incomplete_specialization_requests();
 int get_loaded_kernel_count(const MetalDevice *device, MetalPipelineType pso_type);
 bool should_load_kernels(const MetalDevice *device, MetalPipelineType pso_type);
 bool load(MetalDevice *device, MetalPipelineType pso_type);
-const MetalKernelPipeline *get_best_pipeline(const MetalDevice *device, DeviceKernel kernel);
+std::shared_ptr<const MetalKernelPipeline> get_best_pipeline(const MetalDevice *device,
+                                                             DeviceKernel kernel);
 void wait_for_all();
 bool is_benchmark_warmup();
 
