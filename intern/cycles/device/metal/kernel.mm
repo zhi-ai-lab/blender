@@ -9,6 +9,7 @@
 #  include <chrono>
 #  include <deque>
 #  include <thread>
+#  include <utility>
 #  include <vector>
 
 #  include "device/metal/device_impl.h"
@@ -19,6 +20,7 @@
 #  include "util/debug.h"
 #  include "util/md5.h"
 #  include "util/path.h"
+#  include "util/scoped_defer.h"
 #  include "util/tbb.h"
 #  include "util/time.h"
 #  include "util/unique_ptr.h"
@@ -100,7 +102,8 @@ struct ShaderCache {
   ~ShaderCache();
 
   /* Get the fastest available pipeline for the specified kernel. */
-  MetalKernelPipeline *get_best_pipeline(DeviceKernel kernel, const MetalDevice *device);
+  std::shared_ptr<const MetalKernelPipeline> get_best_pipeline(DeviceKernel kernel,
+                                                               const MetalDevice *device);
 
   /* Non-blocking request for a kernel, optionally specialized to the scene being rendered by
    * device. */
@@ -116,7 +119,7 @@ struct ShaderCache {
 
   void compile_thread_func();
 
-  using PipelineCollection = std::vector<unique_ptr<MetalKernelPipeline>>;
+  using PipelineCollection = std::vector<std::shared_ptr<MetalKernelPipeline>>;
 
   struct OccupancyTuningParameters {
     int threads_per_threadgroup = 0;
@@ -128,7 +131,7 @@ struct ShaderCache {
   PipelineCollection pipelines[DEVICE_KERNEL_NUM];
   id<MTLDevice> mtlDevice;
 
-  static bool running;
+  static std::atomic_bool running;
   std::condition_variable cond_var;
   std::deque<unique_ptr<MetalKernelPipeline>> request_queue;
   std::vector<std::thread> compile_threads;
@@ -136,11 +139,11 @@ struct ShaderCache {
   std::atomic_int incomplete_specialization_requests = 0;
 };
 
-bool ShaderCache::running = true;
+std::atomic_bool ShaderCache::running = true;
 
 const int MAX_POSSIBLE_GPUS_ON_SYSTEM = 8;
 using DeviceShaderCache = std::pair<id<MTLDevice>, unique_ptr<ShaderCache>>;
-int g_shaderCacheCount = 0;
+std::atomic_int g_shaderCacheCount = 0;
 DeviceShaderCache g_shaderCache[MAX_POSSIBLE_GPUS_ON_SYSTEM];
 
 /* Next UID for associating a MetalDispatchPipeline with an originating MetalKernelPipeline. */
@@ -148,26 +151,29 @@ static std::atomic_int g_next_pipeline_id = 0;
 
 ShaderCache *get_shader_cache(id<MTLDevice> mtlDevice)
 {
+  static thread_mutex g_shaderCacheCountMutex;
+  thread_scoped_lock lock(g_shaderCacheCountMutex);
   for (int i = 0; i < g_shaderCacheCount; i++) {
     if (g_shaderCache[i].first == mtlDevice) {
       return g_shaderCache[i].second.get();
     }
   }
 
-  static thread_mutex g_shaderCacheCountMutex;
-  g_shaderCacheCountMutex.lock();
-  int index = g_shaderCacheCount++;
-  g_shaderCacheCountMutex.unlock();
+  const int index = g_shaderCacheCount;
 
   assert(index < MAX_POSSIBLE_GPUS_ON_SYSTEM);
   g_shaderCache[index].first = mtlDevice;
   g_shaderCache[index].second = make_unique<ShaderCache>(mtlDevice);
+  g_shaderCacheCount++;
   return g_shaderCache[index].second.get();
 }
 
 ShaderCache::~ShaderCache()
 {
-  running = false;
+  {
+    thread_scoped_lock lock(cache_mutex);
+    running = false;
+  }
   cond_var.notify_all();
 
   metal_printf("Waiting for ShaderCache threads... (incomplete_requests = %d)",
@@ -180,7 +186,7 @@ ShaderCache::~ShaderCache()
 
 void ShaderCache::wait_for_all()
 {
-  while (incomplete_requests > 0) {
+  while (running && incomplete_requests > 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 }
@@ -212,10 +218,8 @@ void ShaderCache::compile_thread_func()
                    device_kernel_as_string(device_kernel),
                    kernel_type_as_string(pso_type));
     }
-    else {
-      /* Do the actual compilation. */
-      pipeline->compile();
-
+    else if (pipeline->compile()) {
+      /* Only usable pipelines count towards the number of loaded kernels. */
       thread_scoped_lock lock(cache_mutex);
       auto &collection = pipelines[device_kernel];
 
@@ -234,6 +238,20 @@ void ShaderCache::compile_thread_func()
         }
       }
       collection.push_back(std::move(pipeline));
+    }
+    else if (running && !pipeline->error_str.empty()) {
+      /* Only fail the render that requested this generic kernel. Other sessions sharing this
+       * cache can retry. Specialized pipelines are optional and can use the generic fallback. */
+      thread_scoped_lock lock(MetalDevice::existing_devices_mutex);
+      MetalDevice *device = MetalDevice::get_device_by_ID(pipeline->originating_device_id, lock);
+      if (device && !device->has_error) {
+        if (pso_type != PSO_GENERIC) {
+          LOG_WARNING << pipeline->error_str;
+        }
+        else if (device->kernels_md5[PSO_GENERIC] == pipeline->kernels_md5) {
+          device->set_error(pipeline->error_str);
+        }
+      }
     }
     incomplete_requests--;
     if (pso_type != PSO_GENERIC) {
@@ -364,36 +382,34 @@ void ShaderCache::load_kernel(DeviceKernel device_kernel,
   cond_var.notify_one();
 }
 
-MetalKernelPipeline *ShaderCache::get_best_pipeline(DeviceKernel kernel, const MetalDevice *device)
+std::shared_ptr<const MetalKernelPipeline> ShaderCache::get_best_pipeline(
+    DeviceKernel kernel, const MetalDevice *device)
 {
-  while (running && !device->has_error) {
-    /* Search all loaded pipelines with matching kernels_md5 checksums. */
-    MetalKernelPipeline *best_match = nullptr;
+  while (running && device->device_id && !device->has_error) {
+    /* Keep the match alive even if another session evicts it during dispatch setup. */
+    std::shared_ptr<MetalKernelPipeline> best_match;
     {
       thread_scoped_lock lock(cache_mutex);
       for (auto &candidate : pipelines[kernel]) {
-        if (candidate->loaded &&
-            candidate->kernels_md5 == device->kernels_md5[candidate->pso_type])
-        {
+        if (candidate->kernels_md5 == device->kernels_md5[candidate->pso_type]) {
           /* Replace existing match if candidate is more specialized. */
           if (!best_match || candidate->pso_type > best_match->pso_type) {
-            best_match = candidate.get();
+            best_match = candidate;
           }
         }
       }
-    }
-
-    if (best_match) {
-      if (best_match->usage_count == 0 && best_match->pso_type != PSO_GENERIC) {
-        metal_printf("Swapping in %s version of %s",
-                     kernel_type_as_string(best_match->pso_type),
-                     device_kernel_as_string(kernel));
+      if (best_match) {
+        if (best_match->usage_count == 0 && best_match->pso_type != PSO_GENERIC) {
+          metal_printf("Swapping in %s version of %s",
+                       kernel_type_as_string(best_match->pso_type),
+                       device_kernel_as_string(kernel));
+        }
+        best_match->usage_count += 1;
+        return best_match;
       }
-      best_match->usage_count += 1;
-      return best_match;
     }
 
-    /* Spin until a matching kernel is loaded, or we're shutting down. */
+    /* Wait for compilation, failure or cancellation. */
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   return nullptr;
@@ -488,8 +504,7 @@ MetalDispatchPipeline::~MetalDispatchPipeline()
 bool MetalDispatchPipeline::update(MetalDevice *metal_device, DeviceKernel kernel)
 {
   this->metal_device = metal_device;
-  const MetalKernelPipeline *best_pipeline = MetalDeviceKernels::get_best_pipeline(metal_device,
-                                                                                   kernel);
+  const auto best_pipeline = MetalDeviceKernels::get_best_pipeline(metal_device, kernel);
   if (!best_pipeline) {
     return false;
   }
@@ -550,24 +565,16 @@ id<MTLFunction> MetalKernelPipeline::make_intersection_function(const char *func
     desc.constantValues = GetConstantValues();
   }
 
-  NSError *error = nullptr;
+  /* Adaptive compilation may omit intersection functions for unused geometry types. */
   id<MTLFunction> rt_intersection_function = [mtlLibrary newFunctionWithDescriptor:desc
-                                                                             error:&error];
-
-  if (rt_intersection_function == nil) {
-    NSString *err = [error localizedDescription];
-    string errors = [err UTF8String];
-
-    error_str = string_printf(
-        "Error getting intersection function \"%s\": %s", function_name, errors.c_str());
-  }
-  else {
+                                                                             error:nullptr];
+  if (rt_intersection_function) {
     rt_intersection_function.label = [@(function_name) copy];
   }
   return rt_intersection_function;
 }
 
-void MetalKernelPipeline::compile()
+bool MetalKernelPipeline::compile()
 {
   const std::string function_name = std::string("cycles_metal_") +
                                     device_kernel_as_string(device_kernel);
@@ -584,13 +591,15 @@ void MetalKernelPipeline::compile()
     func_desc.constantValues = GetConstantValues();
   }
 
-  function = [mtlLibrary newFunctionWithDescriptor:func_desc error:&error];
+  id<MTLFunction> function = [mtlLibrary newFunctionWithDescriptor:func_desc error:&error];
+  SCOPED_DEFER([function release]);
 
   if (function == nil) {
-    NSString *err = [error localizedDescription];
-    string errors = [err UTF8String];
-    metal_printf("Error getting function \"%s\": %s", function_name.c_str(), errors.c_str());
-    return;
+    const char *message = error.localizedDescription.UTF8String;
+    error_str = string_printf("Failed to get Metal function \"%s\": %s",
+                              function_name.c_str(),
+                              message ? message : "Unknown error");
+    return false;
   }
 
   function.label = [@(function_name.c_str()) copy];
@@ -643,6 +652,7 @@ void MetalKernelPipeline::compile()
 
   MTLComputePipelineDescriptor *computePipelineStateDescriptor =
       [[MTLComputePipelineDescriptor alloc] init];
+  SCOPED_DEFER([computePipelineStateDescriptor release]);
 
   computePipelineStateDescriptor.buffers[0].mutability = MTLMutabilityImmutable;
   computePipelineStateDescriptor.buffers[1].mutability = MTLMutabilityImmutable;
@@ -724,8 +734,7 @@ void MetalKernelPipeline::compile()
 
   /* Lambda to do the actual pipeline compilation. */
   auto do_compilation = [&]() {
-    __block bool compilation_finished = false;
-    __block string error_str;
+    string message;
 
     if (loading_existing_archive || !DebugFlags().metal.use_async_pso_creation) {
       /* Use the blocking variant of newComputePipelineStateWithDescriptor if an archive exists on
@@ -736,37 +745,46 @@ void MetalKernelPipeline::compile()
                                                           options:pipelineOptions
                                                        reflection:nullptr
                                                             error:&error];
-      const char *err = error ? [[error localizedDescription] UTF8String] : nullptr;
-      error_str = err ? err : "nil";
+      if (const char *description = error.localizedDescription.UTF8String) {
+        message = description;
+      }
     }
     else {
-      /* Use the async variant of newComputePipelineStateWithDescriptor if no archive exists on
-       * disk. This allows us to respond to app shutdown. */
+      /* An asynchronous completion can arrive after cancellation or shutdown. Keep its result
+       * independent of the request and publish it before the compiler thread reads it. */
+      struct CompilationResult {
+        id<MTLComputePipelineState> pipeline = nil;
+        string message;
+        std::atomic_bool finished = false;
+
+        ~CompilationResult()
+        {
+          [pipeline release];
+        }
+      };
+      const auto result = std::make_shared<CompilationResult>();
       [mtlDevice
           newComputePipelineStateWithDescriptor:computePipelineStateDescriptor
                                         options:pipelineOptions
                               completionHandler:^(id<MTLComputePipelineState> computePipelineState,
                                                   MTLComputePipelineReflection * /*reflection*/,
                                                   NSError *error) {
-                                pipeline = computePipelineState;
-
-                                /* Retain the pipeline so we can use it safely past the completion
-                                 * handler. */
-                                if (pipeline) {
-                                  [pipeline retain];
+                                result->pipeline = [computePipelineState retain];
+                                if (const char *description =
+                                        error.localizedDescription.UTF8String) {
+                                  result->message = description;
                                 }
-                                const char *err = error ?
-                                                      [[error localizedDescription] UTF8String] :
-                                                      nullptr;
-                                error_str = err ? err : "nil";
-
-                                compilation_finished = true;
+                                result->finished = true;
                               }];
 
-      /* Immediately wait for either the compilation to finish or for app shutdown. */
-      while (ShaderCache::running && !compilation_finished) {
+      while (!result->finished) {
+        if (!ShaderCache::running || MetalDevice::is_device_cancelled(originating_device_id)) {
+          return;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
+      pipeline = std::exchange(result->pipeline, nil);
+      message = std::move(result->message);
     }
 
     if (creating_new_archive && pipeline) {
@@ -781,14 +799,10 @@ void MetalKernelPipeline::compile()
     }
 
     if (!pipeline) {
-      metal_printf(
-          "newComputePipelineStateWithDescriptor failed for \"%s\"%s. "
-          "Error:\n%s\n",
-          device_kernel_as_string(device_kernel),
-          (archive && !recreate_archive) ? " Archive may be incomplete or corrupt - attempting "
-                                           "recreation.." :
-                                           "",
-          error_str.c_str());
+      error_str = string_printf("Failed to create Metal pipeline \"%s\" (%s): %s",
+                                function_name.c_str(),
+                                kernel_type_as_string(pso_type),
+                                message.empty() ? "Unknown error" : message.c_str());
     }
   };
 
@@ -798,7 +812,8 @@ void MetalKernelPipeline::compile()
 
   /* An archive might have a corrupt entry and fail to materialize the pipeline. This shouldn't
    * happen, but if it does we recreate it. */
-  if (pipeline == nil && archive) {
+  if (pipeline == nil && archive && !error_str.empty()) {
+    metal_printf("%s. Retrying pipeline creation.", error_str.c_str());
     recreate_archive = true;
     pipelineOptions = MTLPipelineOptionNone;
     path_remove(metalbin_path);
@@ -814,7 +829,7 @@ void MetalKernelPipeline::compile()
                  device_kernel,
                  device_kernel_as_string(device_kernel),
                  duration);
-    return;
+    return false;
   }
 
   if (!num_threads_per_block) {
@@ -837,10 +852,6 @@ void MetalKernelPipeline::compile()
     }
   }
 
-  this->loaded = true;
-  [computePipelineStateDescriptor release];
-  computePipelineStateDescriptor = nil;
-
   if (!use_binary_archive) {
     metal_printf("%16s | %2d | %-55s | %7.2fs",
                  kernel_type_as_string(pso_type),
@@ -857,6 +868,7 @@ void MetalKernelPipeline::compile()
                  creating_new_archive ? " new" : "load",
                  metalbin_name.c_str());
   }
+  return true;
 }
 
 bool MetalDeviceKernels::load(MetalDevice *device, MetalPipelineType pso_type)
@@ -904,8 +916,8 @@ bool MetalDeviceKernels::should_load_kernels(const MetalDevice *device, MetalPip
   return get_loaded_kernel_count(device, pso_type) != DEVICE_KERNEL_NUM;
 }
 
-const MetalKernelPipeline *MetalDeviceKernels::get_best_pipeline(const MetalDevice *device,
-                                                                 DeviceKernel kernel)
+std::shared_ptr<const MetalKernelPipeline> MetalDeviceKernels::get_best_pipeline(
+    const MetalDevice *device, DeviceKernel kernel)
 {
   return get_shader_cache(device->mtlDevice)->get_best_pipeline(kernel, device);
 }

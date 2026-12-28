@@ -44,12 +44,20 @@ MetalDevice *MetalDevice::get_device_by_ID(const int ID,
 bool MetalDevice::is_device_cancelled(const int ID)
 {
   thread_scoped_lock lock(existing_devices_mutex);
-  return get_device_by_ID(ID, lock) == nullptr;
+  const MetalDevice *device = get_device_by_ID(ID, lock);
+  return !device || device->has_error;
 }
 
 BVHLayoutMask MetalDevice::get_bvh_layout_mask(const uint64_t /*kernel_features*/) const
 {
   return use_metalrt ? BVH_LAYOUT_METAL : BVH_LAYOUT_BVH2;
+}
+
+const string &MetalDevice::error_message()
+{
+  /* The first error can be set on a compiler thread. Only read the message once published. */
+  static const string no_error;
+  return has_error ? error_msg : no_error;
 }
 
 void MetalDevice::set_error(const string &error)
@@ -445,6 +453,7 @@ void MetalDevice::make_source(MetalPipelineType pso_type, const uint64_t kernel_
 bool MetalDevice::load_kernels(const uint64_t _kernel_features)
 {
   @autoreleasepool {
+    thread_scoped_lock lock(existing_devices_mutex);
     kernel_features |= _kernel_features;
 
     /* check if GPU is supported */
@@ -528,6 +537,7 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
     id<MTLDevice> mtlDevice;
     string source;
+    string kernels_md5;
 
     /* Safely gather any state required for the MSL->AIR compilation. */
     {
@@ -551,6 +561,7 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
       mtlDevice = instance->mtlDevice;
       source = instance->source[pso_type];
+      kernels_md5 = instance->kernels_md5[pso_type];
     }
 
     /* Perform the actual compilation using our cached context. The MetalDevice can safely destruct
@@ -606,6 +617,11 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
     {
       thread_scoped_lock lock(existing_devices_mutex);
       if (MetalDevice *instance = get_device_by_ID(device_id, lock)) {
+        /* A newer render may have requested a different set of generic kernels. */
+        if (pso_type == PSO_GENERIC && instance->kernels_md5[pso_type] != kernels_md5) {
+          [mtlLibrary release];
+          return;
+        }
         if (mtlLibrary) {
           if (error && [error localizedDescription]) {
             LOG_WARNING << "MSL compilation messages: "
@@ -618,8 +634,16 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
           MetalDeviceKernels::load(instance, pso_type);
         }
         else {
-          NSString *err = [error localizedDescription];
-          instance->set_error(string_printf("Failed to compile library:\n%s", [err UTF8String]));
+          const char *message = error.localizedDescription.UTF8String;
+          const string reason = string_printf("Failed to compile Metal library %s: %s",
+                                              kernel_type_as_string(pso_type),
+                                              message ? message : "Unknown error");
+          if (pso_type == PSO_GENERIC) {
+            instance->set_error(reason);
+          }
+          else {
+            LOG_WARNING << reason;
+          }
         }
       }
     }
@@ -892,8 +916,8 @@ void MetalDevice::cancel()
 
 bool MetalDevice::is_ready(string &status) const
 {
-  if (!error_msg.empty()) {
-    /* Avoid hanging if we had an error. */
+  if (has_error || !device_id) {
+    /* A failed or cancelled compilation will never populate the cache. */
     return true;
   }
 
