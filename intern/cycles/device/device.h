@@ -4,13 +4,17 @@
 
 #pragma once
 
+#include <bitset>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 
 #include "bvh/params.h"
 
 #include "device/denoise.h"
 #include "device/memory.h"
+
+#include "kernel/svm/types.h"
 
 #include "util/profiling.h"
 #include "util/stats.h"
@@ -195,6 +199,10 @@ class Device {
 
   /* constant memory */
   virtual void const_copy_to(const char *name, void *host, const size_t size) = 0;
+
+  /* Devices can opt in to receiving the set of volume opcodes before loading kernels.
+   * An empty set means no SVM program has been compiled yet. */
+  std::optional<std::bitset<NODE_NUM>> svm_volume_nodes;
 
   /* load/compile kernels, must be called before adding tasks */
   virtual bool load_kernels(const uint64_t /*kernel_features*/)

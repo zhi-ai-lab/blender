@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include <algorithm>
+#include <array>
 #include <functional>
 
 #include "device/device.h"
@@ -46,12 +47,59 @@ void SVMShaderManager::device_update_shader(Scene *scene,
 
   SVMCompiler::Summary summary;
   SVMCompiler compiler(scene, progress);
+  compiler.volume_node_types_used = volume_node_types_used;
   compiler.background = (shader == scene->background->get_shader(scene));
   compiler.compile(shader, *svm_nodes, 0, &summary);
 
   LOG_DEBUG << "Compilation summary:\n"
             << "Shader name: " << shader->name << "\n"
             << summary.full_report();
+}
+
+bool SVMShaderManager::update_volume_nodes(Device *device,
+                                           DeviceScene *dscene,
+                                           Scene *scene,
+                                           Progress &progress)
+{
+  if (!need_update()) {
+    return false;
+  }
+
+  vector<Device *> devices;
+  device->foreach_device([&](Device *sub_device) {
+    if (sub_device->svm_volume_nodes) {
+      devices.push_back(sub_device);
+    }
+  });
+  if (devices.empty()) {
+    return false;
+  }
+
+  /* Rebuild the union from scratch on every shader update. Workers only set bits.
+   * The jump table precedes the per-type instructions. */
+  std::array<std::atomic_bool, NODE_NUM> used = {};
+  used[NODE_SHADER_JUMP] = true;
+  volume_node_types_used = used.data();
+  device_update_specific(device, dscene, scene, progress);
+  volume_node_types_used = nullptr;
+  if (need_update()) {
+    /* Cancelled before all shader programs were built. */
+    return false;
+  }
+
+  std::bitset<NODE_NUM> nodes;
+  for (int i = 0; i < NODE_NUM; i++) {
+    nodes[i] = used[i];
+  }
+
+  bool changed = false;
+  for (Device *sub_device : devices) {
+    if (*sub_device->svm_volume_nodes != nodes) {
+      *sub_device->svm_volume_nodes = nodes;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 void SVMShaderManager::device_update_specific(Device *device,
@@ -434,6 +482,9 @@ void SVMCompiler::stack_clear_temporary(ShaderNode *node)
 void SVMCompiler::add_node(ShaderNodeType type)
 {
   svm_node_types_used[type] = true;
+  if (current_type == SHADER_TYPE_VOLUME && volume_node_types_used) {
+    volume_node_types_used[type].store(true, std::memory_order_relaxed);
+  }
   current_svm_nodes.push_back_slow(type);
 }
 
@@ -1203,7 +1254,6 @@ void SVMCompiler::compile_type(Shader *shader, ShaderGraph *graph, ShaderType ty
 
 void SVMCompiler::compile(Shader *shader, array<int> &svm_nodes, const int index, Summary *summary)
 {
-  svm_node_types_used[NODE_SHADER_JUMP] = true;
   add_node(nullptr, NODE_SHADER_JUMP, SVMNodeShaderJump{0, 0, 0});
   svm_nodes.append(current_svm_nodes);
   current_svm_nodes.clear();

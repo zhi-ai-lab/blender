@@ -216,20 +216,50 @@ void ShaderCache::compile_thread_func()
       /* Do the actual compilation. */
       pipeline->compile();
 
+      /* Use the same lock order as load_kernels. A volume shader edit can introduce
+       * another generic key while other sessions still need their current variants. */
+      thread_scoped_lock devices_lock(MetalDevice::existing_devices_mutex, std::defer_lock);
+      if (pso_type == PSO_GENERIC) {
+        devices_lock.lock();
+      }
       thread_scoped_lock lock(cache_mutex);
       auto &collection = pipelines[device_kernel];
 
-      /* Cache up to 3 kernel variants with the same pso_type in memory, purging oldest first. */
+      /* Two sessions can request the same key before either compilation completes.
+       * Keep only one successful copy, otherwise all duplicates would be pinned. */
+      if (pso_type == PSO_GENERIC) {
+        const auto matches = [&](const auto &entry) {
+          return entry->pso_type == PSO_GENERIC && entry->pipeline &&
+                 entry->kernels_md5 == pipeline->kernels_md5;
+        };
+        if (std::any_of(collection.begin(), collection.end(), matches)) {
+          [pipeline->function release];
+          [pipeline->pipeline release];
+          incomplete_requests--;
+          continue;
+        }
+      }
+
+      /* Keep the latest three variants and any older generic variants still in use.
+       * A session waiting for a generic kernel cannot fall back to another pipeline. */
       int max_entries_of_same_pso_type = 3;
       for (int i = (int)collection.size() - 1; i >= 0; i--) {
         if (collection[i]->pso_type == pso_type) {
           max_entries_of_same_pso_type -= 1;
-          if (max_entries_of_same_pso_type == 0) {
+          if (max_entries_of_same_pso_type <= 0) {
+            if (pso_type == PSO_GENERIC) {
+              const auto &devices = MetalDevice::active_device_ids;
+              const auto in_use = [&](const auto &entry) {
+                return entry.second->kernels_md5[PSO_GENERIC] == collection[i]->kernels_md5;
+              };
+              if (std::any_of(devices.begin(), devices.end(), in_use)) {
+                continue;
+              }
+            }
             metal_printf("Purging oldest %s:%s kernel from ShaderCache",
                          kernel_type_as_string(pso_type),
                          device_kernel_as_string(device_kernel));
             collection.erase(collection.begin() + i);
-            break;
           }
         }
       }

@@ -94,6 +94,13 @@ CCL_NAMESPACE_BEGIN
     case node: \
       if (!kernel_data_svm_usage_##node) \
         break;
+#elif defined(__KERNEL_SVM_VOLUME_SPECIALIZATION__)
+#  define SVM_CASE(node) \
+    case node: \
+      if constexpr (type == SHADER_TYPE_VOLUME && !SVM_VOLUME_##node) { \
+        kernel_assert(!"Unexpected opcode in specialized volume shader"); \
+        return; \
+      }
 #else
 #  define SVM_CASE(node) case node:
 #endif

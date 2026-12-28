@@ -37,7 +37,12 @@ class SVMShaderManager : public ShaderManager {
                               Progress &progress) override;
   void device_free(Device *device, DeviceScene *dscene, Scene *scene) override;
 
+  /* Compile once for all devices which specialize the volume interpreter. */
+  bool update_volume_nodes(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
+
  protected:
+  std::atomic_bool *volume_node_types_used = nullptr;
+
   void device_update_shader(Scene *scene,
                             Shader *shader,
                             Progress &progress,
@@ -100,9 +105,8 @@ class SVMCompiler {
     requires(std::is_class_v<T> && sizeof(T) % sizeof(int) == 0 && alignof(T) <= sizeof(uint))
   {
     const ShaderNodeType resolved_type = node_type(shader_node, type, use_derivatives);
-    current_svm_nodes.push_back_slow(resolved_type);
+    add_node(resolved_type);
     const int *data = reinterpret_cast<const int *>(&node);
-    svm_node_types_used[resolved_type] = true;
     for (size_t i = 0; i < sizeof(T) / sizeof(int); i++) {
       current_svm_nodes.push_back_slow(data[i]);
     }
@@ -162,6 +166,7 @@ class SVMCompiler {
 
   Scene *scene;
   Progress &progress;
+  std::atomic_bool *volume_node_types_used = nullptr;
   ShaderGraph *current_graph;
   ShaderNode *current_node;
   bool background;

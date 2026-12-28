@@ -134,6 +134,11 @@ class MetalDevice : public Device {
 
   bool use_adaptive_compilation();
 
+  bool use_svm_volume_specialization() const
+  {
+    return svm_volume_nodes && svm_volume_nodes->any();
+  }
+
   bool use_local_atomic_sort() const;
 
   string preprocess_source(MetalPipelineType pso_type,

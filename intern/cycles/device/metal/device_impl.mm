@@ -160,6 +160,15 @@ MetalDevice::MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
                  kernel_type_as_string(
                      (MetalPipelineType)min((int)kernel_specialization_level, (int)PSO_NUM - 1)));
 
+    /* Experimental. The specialized PSOs already use function constants for SVM usage. */
+    if (const char *str = getenv("CYCLES_METAL_VOLUME_SPECIALIZATION")) {
+      if (atoi(str) != 0 && use_adaptive_compilation() &&
+          kernel_specialization_level == PSO_GENERIC)
+      {
+        svm_volume_nodes.emplace();
+      }
+    }
+
     /* Command queue for path-tracing work on the GPU. In a situation where multiple
      * MetalDeviceQueues are spawned from one MetalDevice, they share the same MTLCommandQueue.
      * This is thread safe and just as performant as each having their own instance. It also
@@ -346,6 +355,19 @@ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
     global_defines += "#define __KERNEL_FEATURES__ " + to_string(kernel_features) + "\n";
   }
 
+  /* Include the opcode set in both the source and its cache key. Keep all other shader
+   * types independent of this specialization, even if they share nodes with a volume. */
+  if ((kernel_features & KERNEL_FEATURE_VOLUME) && use_svm_volume_specialization()) {
+    global_defines += "#define __KERNEL_SVM_VOLUME_SPECIALIZATION__\n";
+#  define SHADER_NODE_TYPE(name) \
+    global_defines += "#define SVM_VOLUME_" #name; \
+    global_defines += (*svm_volume_nodes)[name] ? " 1\n" : " 0\n";
+#  define SHADER_NODE_TYPE_DERIVATIVE(name) \
+    SHADER_NODE_TYPE(name) \
+    SHADER_NODE_TYPE(name##_DERIVATIVE)
+#  include "kernel/svm/node_types_template.h"
+  }
+
   if (use_metalrt) {
     global_defines += "#define __KERNEL_METALRT__\n";
     if (motion_blur) {
@@ -445,6 +467,7 @@ void MetalDevice::make_source(MetalPipelineType pso_type, const uint64_t kernel_
 bool MetalDevice::load_kernels(const uint64_t _kernel_features)
 {
   @autoreleasepool {
+    thread_scoped_lock lock(existing_devices_mutex);
     kernel_features |= _kernel_features;
 
     /* check if GPU is supported */
@@ -528,6 +551,7 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
     id<MTLDevice> mtlDevice;
     string source;
+    string kernels_md5;
 
     /* Safely gather any state required for the MSL->AIR compilation. */
     {
@@ -551,6 +575,7 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
       mtlDevice = instance->mtlDevice;
       source = instance->source[pso_type];
+      kernels_md5 = instance->kernels_md5[pso_type];
     }
 
     /* Perform the actual compilation using our cached context. The MetalDevice can safely destruct
@@ -606,6 +631,11 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
     {
       thread_scoped_lock lock(existing_devices_mutex);
       if (MetalDevice *instance = get_device_by_ID(device_id, lock)) {
+        /* A newer render may have requested a different set of generic kernels. */
+        if (pso_type == PSO_GENERIC && instance->kernels_md5[pso_type] != kernels_md5) {
+          [mtlLibrary release];
+          return;
+        }
         if (mtlLibrary) {
           if (error && [error localizedDescription]) {
             LOG_WARNING << "MSL compilation messages: "

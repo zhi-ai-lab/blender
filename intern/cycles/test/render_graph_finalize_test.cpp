@@ -9,9 +9,11 @@
 #include "scene/scene.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
+#include "scene/svm.h"
 
 #include "util/array.h"
 #include "util/log.h"
+#include "util/progress.h"
 #include "util/stats.h"
 #include "util/string.h"
 #include "util/vector.h"
@@ -240,6 +242,49 @@ class RenderGraph : public testing::Test {
     device_cpu.reset();
   }
 };
+
+TEST_F(RenderGraph, svm_volume_node_usage)
+{
+  Progress progress;
+  auto *svm = static_cast<SVMShaderManager *>(scene->shader_manager.get());
+  Shader *shader = scene->default_volume;
+  shader->reference();
+
+  const auto update = [&](const bool use_attribute) {
+    auto volume_graph = make_unique<ShaderGraph>();
+    ShaderGraphBuilder volume(volume_graph.get());
+    volume.add_node(ShaderNodeBuilder<ScatterVolumeNode>(*volume_graph, "Scatter"))
+        .output_volume_closure("Scatter::Volume");
+    if (use_attribute) {
+      volume.add_attribute("density").add_connection("density::Fac", "Scatter::Density");
+    }
+    shader->set_graph(std::move(volume_graph));
+    shader->tag_update(scene.get());
+    svm->device_update_pre(device_cpu.get(), &scene->dscene, scene.get(), progress);
+    return svm->update_volume_nodes(device_cpu.get(), &scene->dscene, scene.get(), progress);
+  };
+
+  /* Devices that do not opt in should leave compilation to the post-load stage. */
+  EXPECT_FALSE(update(false));
+  EXPECT_TRUE(svm->need_update());
+
+  auto &nodes = device_cpu->svm_volume_nodes.emplace();
+  EXPECT_TRUE(update(false));
+  EXPECT_TRUE(nodes[NODE_SHADER_JUMP]);
+  EXPECT_TRUE(nodes[NODE_CLOSURE_VOLUME]);
+  EXPECT_TRUE(nodes[NODE_END]);
+  EXPECT_FALSE(nodes[NODE_CLOSURE_BSDF]);
+  EXPECT_FALSE(nodes[NODE_ATTR]);
+
+  /* Changing the density input preserves kernel features but changes the volume program. */
+  const uint64_t features = svm->get_kernel_features(scene.get());
+  EXPECT_TRUE(update(true));
+  EXPECT_EQ(svm->get_kernel_features(scene.get()), features);
+  EXPECT_TRUE(nodes[NODE_ATTR]);
+  EXPECT_FALSE(update(true));
+  EXPECT_TRUE(update(false));
+  EXPECT_FALSE(nodes[NODE_ATTR]);
+}
 
 /*
  * Test deduplication of nodes that have inputs, some of them folded.

@@ -224,6 +224,18 @@ void Scene::device_update(Device *device_, Progress &progress)
     /* Update kernel features. After shaders and passes since those affect features. */
     update_kernel_features();
 
+    /* An adaptive kernel may need the SVM instructions before loading. Data upload still
+     * happens in device_update_post. Shader edits can change opcodes without changing features. */
+    if (!shader_manager->use_osl()) {
+      auto *svm = static_cast<SVMShaderManager *>(shader_manager.get());
+      if (svm->update_volume_nodes(device, &dscene, this, progress)) {
+        kernels_loaded = false;
+      }
+      if (progress.get_cancel() || device->have_error()) {
+        return;
+      }
+    }
+
     /* Load render kernels, before uploading most data to the GPU, and before displacement and
      * background light need to run kernels.
      *
