@@ -156,6 +156,17 @@ MetalDevice::MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
     if (auto *envstr = getenv("CYCLES_METAL_SPECIALIZATION_LEVEL")) {
       kernel_specialization_level = (MetalPipelineType)atoi(envstr);
     }
+
+    /* The paravirtual GPU can fail to create pipeline descriptor buffers for large shading
+     * kernels. Compile only scene features and skip the additional specialization pass. */
+    if (const char *str = getenv("CYCLES_METAL_PARAVIRTUAL")) {
+      if (strcmp(str, "1") == 0 && [mtlDevice.name hasPrefix:@"Apple Paravirtual"]) {
+        use_paravirtual_kernels = true;
+        kernel_specialization_level = PSO_GENERIC;
+        metal_printf("Using paravirtual Metal kernels");
+      }
+    }
+
     metal_printf("kernel_specialization_level = %s",
                  kernel_type_as_string(
                      (MetalPipelineType)min((int)kernel_specialization_level, (int)PSO_NUM - 1)));
@@ -315,8 +326,13 @@ void MetalDevice::prepare_residency()
 #  endif
 }
 
-bool MetalDevice::support_device(const uint64_t /*kernel_features*/)
+bool MetalDevice::support_device(const uint64_t features)
 {
+  /* Volume kernels can still cause GPU timeouts on the paravirtual device. */
+  if (use_paravirtual_kernels && (features & KERNEL_FEATURE_VOLUME)) {
+    set_error("Paravirtual Metal kernels do not support volumes. Use CPU rendering.");
+    return false;
+  }
   return true;
 }
 
@@ -329,7 +345,7 @@ bool MetalDevice::check_peer_access(Device * /*peer_device*/)
 
 bool MetalDevice::use_adaptive_compilation()
 {
-  return DebugFlags().metal.adaptive_compile;
+  return use_paravirtual_kernels || DebugFlags().metal.adaptive_compile;
 }
 
 bool MetalDevice::use_local_atomic_sort() const
@@ -360,6 +376,9 @@ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
   global_defines += "#define WITH_CYCLES_DEBUG\n";
 #  endif
 
+  if (use_paravirtual_kernels) {
+    global_defines += "#define __KERNEL_METAL_PARAVIRTUAL__\n";
+  }
   global_defines += "#define __KERNEL_METAL_APPLE__\n";
   if (@available(macos 14.0, *)) {
     /* Use Program Scope Global Built-ins, when available. */
@@ -528,6 +547,7 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
     id<MTLDevice> mtlDevice;
     string source;
+    bool optimize_for_size;
 
     /* Safely gather any state required for the MSL->AIR compilation. */
     {
@@ -551,6 +571,7 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
       mtlDevice = instance->mtlDevice;
       source = instance->source[pso_type];
+      optimize_for_size = instance->use_paravirtual_kernels;
     }
 
     /* Perform the actual compilation using our cached context. The MetalDevice can safely destruct
@@ -558,6 +579,9 @@ void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_ty
 
     MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
 
+    if (optimize_for_size) {
+      options.optimizationLevel = MTLLibraryOptimizationLevelSize;
+    }
     options.fastMathEnabled = YES;
     options.languageVersion = MTLLanguageVersion3_0;
 #  if defined(MAC_OS_VERSION_14_0)

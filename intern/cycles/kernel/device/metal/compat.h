@@ -27,8 +27,14 @@
 /* Qualifiers */
 
 #define ccl_device
-#define ccl_device_inline ccl_device __attribute__((always_inline))
-#define ccl_device_forceinline ccl_device __attribute__((always_inline))
+#ifdef __KERNEL_METAL_PARAVIRTUAL__
+/* Let the size optimizer decide which functions to inline. */
+#  define ccl_device_inline ccl_device
+#  define ccl_device_forceinline ccl_device
+#else
+#  define ccl_device_inline ccl_device __attribute__((always_inline))
+#  define ccl_device_forceinline ccl_device __attribute__((always_inline))
+#endif
 #define ccl_device_noinline ccl_device __attribute__((noinline))
 
 #define ccl_device_extern extern "C"
