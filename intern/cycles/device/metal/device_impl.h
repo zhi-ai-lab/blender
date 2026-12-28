@@ -76,6 +76,7 @@ class MetalDevice : public Device {
 
   uint64_t kernel_features = 0;
   bool using_nanovdb = false;
+  bool use_paravirtual_kernels = false;
   int max_threads_per_threadgroup;
 
   int mtlDevId = 0;
